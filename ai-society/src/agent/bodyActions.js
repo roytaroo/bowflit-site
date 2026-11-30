@@ -82,7 +82,7 @@ function pickShareable (items) {
 async function handTo (bot, to, item, n) {
   const target = () => bot.players[to]?.entity
   if (!target()) return false
-  await limitedGo(bot, target().position, 1, 30000)
+  await limitedGo(bot, target().position, 2, 30000)
   const e = target()
   if (!e) return false
   bot.modes?.pauseFor?.('item_collecting', 20000) // 投げた物を自分で拾い直さないように
@@ -90,7 +90,17 @@ async function handTo (bot, to, item, n) {
   const onCollect = (collector) => { if (collector?.username === to) received = true }
   bot.on('playerCollect', onCollect)
   try {
-    await bot.lookAt(e.position.offset(0, 0.3, 0), true) // 足元をめがけて落とす
+    // まっすぐ投げると約3ブロック飛ぶので、相手から3ブロックくらい離れて、相手の胸に向けて投げる
+    // (近すぎると自分で拾ってしまう)
+    const until0 = Date.now() + 1500
+    while (e.position.distanceTo(bot.entity.position) < 2.6 && Date.now() < until0) {
+      await bot.lookAt(e.position.offset(0, 1.6, 0), true)
+      bot.setControlState('back', true)
+      await new Promise(resolve => setTimeout(resolve, 150))
+    }
+    bot.setControlState('back', false)
+    await bot.lookAt(e.position.offset(0, 0.9, 0), true)
+    await new Promise(resolve => setTimeout(resolve, 300)) // 向きがサーバーに伝わるのを待つ
     const it = bot.inventory.items().find(i => i.name === item)
     if (!it) return false
     await bot.toss(it.type, null, Math.min(n, bot.inventory.items().filter(i => i.name === item).reduce((s, i) => s + i.count, 0)))
@@ -348,7 +358,7 @@ export const BODY_ACTIONS = {
       const n = Math.max(1, Math.min(have, Number(a.count) || (have >= 8 ? 4 : 1)))
       const ok = await handTo(bot, to, item, n)
       if (ok) ctx.agent.onGave?.(to, item, n)
-      return ok ? `${to}に${item}を${n}個渡した` : `${to}に${item}を投げたが、受け取ってもらえなかった (足元に落ちている)`
+      return ok ? `${to}に${item}を${n}個渡した` : `${to}の足元に${item}を置いた (まだ拾ってもらっていない)`
     }
   },
   store_items: {

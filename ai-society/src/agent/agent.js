@@ -347,6 +347,7 @@ export class Agent {
         if (since < minGap) { await this._choreOnce(); continue }
         // プレイヤーへの返事を作っている間は、次の行動を考えるのを待つ (AIを返事に専念させる)
         if (this.society.floor?.busy?.()) { await this._choreOnce(); continue }
+        if (Date.now() < (this._lingerUntil || 0)) { await this._choreOnce(); continue } // だいきと話している間は、遠くへ行く計画を立てない
         // LLMが混んでいるときは待つ (9人が一斉に考えて詰まらないように)
         const maxPending = this.cfg.llm?.max_pending ?? Math.max(2, this.society.aliveAgents().length)
         if (this.society.llm.pending() >= maxPending) { await this._choreOnce(); continue }
@@ -367,6 +368,13 @@ export class Agent {
   // ------------------------------------------------------------------ 自分の仕事 (LLMなし)
   // 足りない素材を集める → 家の場所を決める → 家を建てる → 役割の仕事、の順に、状況を見て自分で選ぶ
   _pickChore () {
+    // だいきと話した直後は、すぐどこかへ行かずにそばにいる (話の続きが聞こえるように)
+    if (Date.now() < (this._lingerUntil || 0) && this._lingerWith) {
+      const e = this.bot.players?.[this._lingerWith]?.entity
+      if (e && this.bot.entity && e.position.distanceTo(this.bot.entity.position) > 6) return { name: 'go_to_player', args: { name: this._lingerWith } }
+      this.faceHuman(this._lingerWith)
+      return null
+    }
     if (this.cfg.agent?.auto_work === false) return null
     const s = this.state({ scanBlocks: false })
     const dusk = this.village && s.timeOfDay != null && s.timeOfDay >= 11800 && s.timeOfDay < 23000
@@ -435,13 +443,6 @@ export class Agent {
   }
 
   async _choreOnce () {
-    // だいきと話した直後は、すぐどこかへ行かずにそばにいる (話の続きが聞こえるように)
-    if (Date.now() < (this._lingerUntil || 0) && this._lingerWith) {
-      const e = this.bot.players?.[this._lingerWith]?.entity
-      if (e && e.position.distanceTo(this.bot.entity.position) > 6) await this._execute({ name: 'go_to_player', args: { name: this._lingerWith } }, 'linger')
-      else { this.faceHuman(this._lingerWith); await sleep(1000) }
-      return null
-    }
     const chore = this._pickChore()
     if (!chore) { await sleep(800); return null }
     return this._runChore(chore)
@@ -982,7 +983,7 @@ export class Agent {
     if (r.action?.name && allowed.includes(r.action.name) && !this.pendingAction?.reflex) {
       this.pendingAction = { name: r.action.name, args: r.action.args || {} }
       if (isHuman) this.memory.add('goal', `${speakerDisplay}に頼まれて${r.action.name}をすることにした`, { importance: 4, about: from, day })
-      if (this.busy) { this.interruptFlag = true; try { this.body?.requestInterrupt(); this.bot.pathfinder.stop() } catch {} } // 頼みごとを優先
+      if (this.busy) { log.info(this.name, `✋ 頼まれたので今の行動 (${this.currentAction?.name}) をやめる`); this.interruptFlag = true; try { this.body?.requestInterrupt(); this.bot.pathfinder.stop() } catch {} } // 頼みごとを優先
     }
     return r
   }
