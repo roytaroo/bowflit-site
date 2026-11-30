@@ -82,7 +82,7 @@ function pickShareable (items) {
 async function handTo (bot, to, item, n) {
   const target = () => bot.players[to]?.entity
   if (!target()) return false
-  await limitedGo(bot, target().position, 2, 30000)
+  await limitedGo(bot, target().position, 1, 30000)
   const e = target()
   if (!e) return false
   bot.modes?.pauseFor?.('item_collecting', 20000) // 投げた物を自分で拾い直さないように
@@ -90,7 +90,7 @@ async function handTo (bot, to, item, n) {
   const onCollect = (collector) => { if (collector?.username === to) received = true }
   bot.on('playerCollect', onCollect)
   try {
-    await bot.lookAt(e.position.offset(0, 1.2, 0), true)
+    await bot.lookAt(e.position.offset(0, 0.3, 0), true) // 足元をめがけて落とす
     const it = bot.inventory.items().find(i => i.name === item)
     if (!it) return false
     await bot.toss(it.type, null, Math.min(n, bot.inventory.items().filter(i => i.name === item).reduce((s, i) => s + i.count, 0)))

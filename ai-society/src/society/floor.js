@@ -84,12 +84,23 @@ export class Floor {
     if (!text || this.isDuplicate(from, text)) return Promise.resolve(null)
     this.society.conversation.holdForHuman((this.cfg.thread_hold_sec) * 1000)
     this.active++
-    const seq = (this.latest.get(from) || 0) + 1
-    this.latest.set(from, seq)
+    // 誰にも聞こえない発言 (住人が遠い) は、前の発言への返事を打ち切らない
+    const heard = this._anyoneHears(from, text)
+    const seq = heard ? (this.latest.get(from) || 0) + 1 : null
+    if (heard) this.latest.set(from, seq)
     // 待っている間に次の発言が来たら、古い発言には個別に返事せず、最新の発言にまとめて返事する
     const run = this.chain.then(() => this._handle(from, text, { ...opts, seq })).finally(() => { this.active-- })
     this.chain = run.catch(() => {})
     return run
+  }
+
+  _anyoneHears (from, text) {
+    const soc = this.society
+    const agents = soc.aliveAgents().filter(a => a.ready?.())
+    if (GROUP_WORDS.test(text) || this.resolve(findAddressed(text, this.aliases())).length) return true
+    const ppos = this.playerPosition(from)
+    const range = soc.config.conversation?.hearing_range ?? 32
+    return !ppos || agents.some(a => !a.bot?.entity || a.bot.entity.position.distanceTo(ppos) <= range)
   }
 
   async _handle (from, text, { source = 'chat', seq = null } = {}) {

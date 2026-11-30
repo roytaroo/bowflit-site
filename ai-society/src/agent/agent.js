@@ -435,6 +435,13 @@ export class Agent {
   }
 
   async _choreOnce () {
+    // だいきと話した直後は、すぐどこかへ行かずにそばにいる (話の続きが聞こえるように)
+    if (Date.now() < (this._lingerUntil || 0) && this._lingerWith) {
+      const e = this.bot.players?.[this._lingerWith]?.entity
+      if (e && e.position.distanceTo(this.bot.entity.position) > 6) await this._execute({ name: 'go_to_player', args: { name: this._lingerWith } }, 'linger')
+      else { this.faceHuman(this._lingerWith); await sleep(1000) }
+      return null
+    }
     const chore = this._pickChore()
     if (!chore) { await sleep(800); return null }
     return this._runChore(chore)
@@ -830,7 +837,7 @@ export class Agent {
     const pn = this.cfg.player?.name
     const player = s.players.find(p => p.name === pn && p.dist <= 12)
     let target = null
-    if (player && now - (this.lastPlayerTalk || 0) > gap && Math.random() < 0.5) target = { name: pn, isHuman: true }
+    if (player && now - (this.lastPlayerTalk || 0) > base * 1000 * (1.2 - soc * 0.8) && Math.random() < 0.5) target = { name: pn, isHuman: true }
     else {
       const mates = s.players.filter(p => p.isAgent && p.dist <= 10)
       const mate = mates[Math.floor(Math.random() * mates.length)]
@@ -961,7 +968,7 @@ export class Agent {
       this.memory.add('goal', `${speakerDisplay}との話で目標を「${r.goal}」にした`, { importance: 5, about: from, day })
     }
     if (r.say) await this.say(r.say, from, { voicePriority })
-    if (isHuman) this.lastPlayerTalk = Date.now()
+    if (isHuman) { this.lastPlayerTalk = Date.now(); this._lingerUntil = Date.now() + 30000; this._lingerWith = from }
     this.lastSpontaneous = Math.max(this.lastSpontaneous || 0, Date.now() - 30000)
     // 頼みごとは言葉から確実に読み取る (小さいAIは引き受けると言っても action を書き忘れる)
     if (isHuman) {
