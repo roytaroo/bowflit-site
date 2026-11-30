@@ -9,17 +9,18 @@ import { requestFromText } from './requests.js'
 import { Body } from '../body/body.js'
 import { DAY_TASKS } from '../society/meeting.js'
 import { Safety } from './safety.js'
-import { Experience, causeJa } from './experience.js'
+import { Experience, causeJa, jaItem } from './experience.js'
 import { ACTIONS } from './actions.js'
 import { AgentMemory } from '../memory/memory.js'
 import { Relationships } from '../society/relationships.js'
 import { findAddressed, splitChat, normName } from '../society/conversation.js'
 import { PRIORITY } from '../llm/client.js'
-import { REQUEST_ACTIONS, buildDecidePrompt, buildReplyPrompt, buildDiaryPrompt, buildDeathReactionPrompt, buildSummarizePrompt, buildLastWordsPrompt, buildWitnessPrompt, buildRespawnPrompt } from './prompts.js'
+import { REQUEST_ACTIONS, buildDecidePrompt, buildReplyPrompt, buildDiaryPrompt, buildDeathReactionPrompt, buildSummarizePrompt, buildLastWordsPrompt, buildWitnessPrompt, buildRespawnPrompt, buildInitiatePrompt } from './prompts.js'
 import { log, sleep, withTimeout } from '../util/log.js'
 
 const require = createRequire(import.meta.url)
 
+const GIFT_WORDS = /(あげる|あげます|どうぞ|プレゼント|渡す|わたす|受け取って|うけとって|やるよ)/
 const DEATH_WORDS = /(was slain|was shot|was blown up|blew up|drowned|fell|hit the ground|burned|burnt|tried to swim in lava|went up in flames|starved|suffocated|was killed|died|withered|froze|was pricked|was squashed|was impaled|experienced kinetic|discovered the floor was lava|walked into)/
 
 export class Agent {
@@ -130,6 +131,7 @@ export class Agent {
     })
     bot.on('death', () => this._onDeath().catch(e => log.error(this.name, 'death処理失敗: ' + e.message)))
     bot.on('health', () => this._onHealth())
+    bot.on('playerCollect', (collector, collected) => this._onCollect(collector, collected))
     bot.on('spawn', () => { if (this._justDied) { const d = this._justDied; this._justDied = null; setTimeout(() => this._onRespawn(d).catch(e => log.warn(this.name, e.message)), 3000) } })
     bot.on('playerJoined', p => this._onPlayerJoined(p))
     bot.on('time', () => this._onTime())
@@ -292,6 +294,7 @@ export class Agent {
 
   _idleStep (n) {
     try { this._greetTick() } catch {}
+    if (n % 5 === 0) this._talkTick().catch(e => log.debug(this.name, '話しかけ失敗: ' + e.message))
     if (n % 4 === 0) try { this._noteSightings() } catch {}
     const bot = this.bot
     if (!this.ready() || !this.alive || this.busy || this.pendingAction || bot.isSleeping) { this._idling = false; return }
@@ -805,10 +808,108 @@ export class Agent {
 
   // プレイヤーとの会話の中で返事する (進行役から順番に呼ばれる)
   async respondInThread (thread, { stance = null, why = '', isGroup = false } = {}) {
-    return this._replyCore({ from: thread.from, text: thread.text, isHuman: true, thread: thread.lines, stance, why, isGroup, voicePriority: 0, llmPriority: PRIORITY.HUMAN })
+    // 「これあげる」のような発言は、物を拾うのを少し待ってから答える (本当にもらったか確かめるため)
+    if (GIFT_WORDS.test(thread.text)) { await sleep(2500); log.info(this.name, `🎁 ${this.receivedText(thread.from)}`) }
+    const r = await this._replyCore({ from: thread.from, text: thread.text, earlier: thread.earlier, isHuman: true, thread: thread.lines, stance, why, isGroup, voicePriority: 0, llmPriority: PRIORITY.HUMAN, deadline: thread.startedAt + 35000, stale: () => thread.seq != null && this.society.floor?.latest?.get(thread.from) !== thread.seq })
+    return r // 古い発言で言わなかったときは { stale: true }
   }
 
-  async _replyCore ({ from, text, isHuman, thread = null, stance = null, why = '', isGroup = false, voicePriority = 1, llmPriority = null }) {
+  // 自分から話しかける: だいきが近くにいれば だいきに、いなければ近くの仲間に。間隔は「おしゃべりの多さ」の設定で変わる
+  async _talkTick () {
+    if (this._talking || !this.ready() || !this.alive || this.bot.isSleeping || this.society.meetingActive) return
+    const base = this.cfg.agent?.spontaneous_say_interval_sec ?? 120
+    if (base >= 1e8) return // 無口
+    if (this.society.conversation.humanThreadActive() || this.society.floor?.busy?.()) return
+    if (this.society.llm.pending() >= 2) return // AIが混んでいるときは、返事や仕事の判断を優先
+    const soc = (this.character.sociability ?? 0.5)
+    const gap = base * 1000 * (1.6 - soc) // 社交的な人ほどよく話しかける
+    const now = Date.now()
+    // 前に誰かと話してから (話しかけた・話しかけられた) 少し間を空ける
+    if (now - (this.lastSpontaneous || 0) < gap * 0.5) return
+    const s = this.state({ scanBlocks: false })
+    const pn = this.cfg.player?.name
+    const player = s.players.find(p => p.name === pn && p.dist <= 12)
+    let target = null
+    if (player && now - (this.lastPlayerTalk || 0) > gap && Math.random() < 0.5) target = { name: pn, isHuman: true }
+    else {
+      const mates = s.players.filter(p => p.isAgent && p.dist <= 10)
+      const mate = mates[Math.floor(Math.random() * mates.length)]
+      if (mate && now - (this.lastSpontaneous || 0) > gap * 1.5 && Math.random() < 0.3) target = { name: mate.name, isHuman: false }
+    }
+    if (!target) return
+    this._talking = true
+    try {
+      const td = this.society.displayName(target.name)
+      const held = this.bot.players?.[target.name]?.entity?.heldItem?.name
+      const messages = buildInitiatePrompt({
+        character: this.character,
+        agentRow: this.store.getAgent(this.name),
+        targetDisplay: td,
+        isHuman: target.isHuman,
+        stateText: describeState(this.state()).split('\n').slice(0, 6).join('\n'),
+        experience: this.experience.text(4),
+        aboutMemories: this.memory.about(target.name, 4),
+        relationText: this.society.relations.describe(this.name, [target.name]),
+        recentChat: this._recentChatText(6),
+        heldItem: held ? (ITEM_JA[held] || held) : null
+      })
+      this.lastSpontaneous = Date.now()
+      if (target.isHuman) this.lastPlayerTalk = Date.now()
+      const r = await this.society.llm.requestJson(messages, { priority: PRIORITY.CHAT, tag: `${this.name}:initiate` })
+      if (!r.say || this.society.conversation.humanThreadActive()) return
+      const say = await this._inVoice(String(r.say), messages, PRIORITY.CHAT)
+      log.info(this.name, `🗨 自分から${td}に話しかける`)
+      this.faceHuman(target.name)
+      await this.say(say, target.name)
+    } finally { this._talking = false }
+  }
+
+  // 話しかけられたら、まずその人の方を向く
+  faceHuman (name) {
+    const e = this.bot?.players?.[name]?.entity
+    if (e && !this.bot.isSleeping && this.bot.lookAt) Promise.resolve(this.bot.lookAt(e.position.offset(0, 1.6, 0))).catch(() => {})
+  }
+
+  // AIが答えられないときの短い返事 (頼みごとは言葉から読み取って、ちゃんとやる)
+  async quickReply (from, text) {
+    const req = requestFromText(text, { from, hasHome: !!this.home })
+    const lines = this.character.lines || {}
+    const pick = arr => arr[Math.floor(Math.random() * arr.length)]
+    let say
+    if (req?.action?.name === 'give') say = pick(lines.ack_give || ['はい、どうぞ', 'ちょっと待ってて、今渡すね'])
+    else if (req?.action) say = pick(lines.ack || ['わかった', 'いいよ'])
+    else say = pick(lines.thinking || ['ん、ちょっと待って', 'え、なになに？'])
+    say = fixVoice(this.character, say)
+    log.info(this.name, `⚡ AIが間に合わないので短く返事: ${say}`)
+    await this.say(say, from)
+    if (req?.action && !this.pendingAction?.reflex) {
+      this.pendingAction = { name: req.action.name, args: req.action.args || {} }
+      if (this.busy) { this.interruptFlag = true; try { this.body?.requestInterrupt() } catch {} }
+    }
+    return { say }
+  }
+
+  // 最近ひろった物 (誰の近くで拾ったか)。「これあげる」の返事で、本当にもらった物だけを話すため
+  _onCollect (collector, collected) {
+    if (collector?.username !== this.name) return
+    let item = null
+    try { item = collected.getDroppedItem?.() } catch {}
+    if (!item) return
+    const me = this.bot.entity?.position
+    const near = Object.values(this.bot.players || {}).filter(p => p.entity && p.username !== this.name && me && p.entity.position.distanceTo(me) <= 6).map(p => p.username)
+    this._received = (this._received || []).filter(r => Date.now() - r.t < 120000)
+    this._received.push({ name: item.name, count: item.count, near, t: Date.now() })
+  }
+
+  receivedText (from) {
+    const list = (this._received || []).filter(r => Date.now() - r.t < 60000 && r.near.includes(from))
+    if (!list.length) return `この1分で${this.society.displayName(from)}の近くで拾った物は何もない (何ももらっていない)`
+    const sum = {}
+    for (const r of list) sum[r.name] = (sum[r.name] || 0) + r.count
+    return `この1分で${this.society.displayName(from)}の近くで拾った物: ` + Object.entries(sum).map(([n, c]) => `${ITEM_JA[n] || jaItem(n)}x${c}`).join(', ')
+  }
+
+  async _replyCore ({ from, text, earlier = [], isHuman, thread = null, stance = null, why = '', isGroup = false, voicePriority = 1, llmPriority = null, deadline = null, stale = null }) {
     const speakerDisplay = this.society.displayName(from)
     const s = this.state()
     if (isHuman) this.society.relations.init(this.name, from, { label: '人間の仲間' })
@@ -827,6 +928,8 @@ export class Agent {
       stateText: describeState(s).split('\n').slice(0, 5).join('\n'), // 時間・体力・位置・持ち物・近くの人 (「鉄ある？」に正直に答えられるように)
       sightings: this.sightingsText(),
       experience: this.experience.text(4),
+      received: isHuman ? this.receivedText(from) : '',
+      earlier,
       thread,
       stance,
       why,
@@ -834,7 +937,11 @@ export class Agent {
       others
     })
     const prio = llmPriority ?? (isHuman ? PRIORITY.HUMAN : PRIORITY.CHAT)
-    const r = await this.society.llm.requestJson(messages, { priority: prio, tag: `${this.name}:reply` })
+    const ask = this.society.llm.requestJson(messages, { priority: prio, tag: `${this.name}:reply` })
+    // プレイヤーへの返事は待たせすぎない (遅れて返すと、まとめて返事しだしたように見える)
+    const r = deadline ? await withTimeout(ask, Math.max(3000, deadline - Date.now()), 'AIの返事') : await ask
+    // 考えている間にその人が次の発言をしたら、古い発言への返事は言わない (最新の発言にまとめて答える)
+    if (stale?.() || (deadline && Date.now() > deadline + 5000)) { log.info(this.name, '古い発言への返事なので言わない'); return { stale: true } }
     if (r.say) r.say = await this._inVoice(r.say, messages, prio)
     const gap = this.cfg.conversation?.reply_delay_ms ?? 800
     await sleep(gap)
@@ -854,6 +961,8 @@ export class Agent {
       this.memory.add('goal', `${speakerDisplay}との話で目標を「${r.goal}」にした`, { importance: 5, about: from, day })
     }
     if (r.say) await this.say(r.say, from, { voicePriority })
+    if (isHuman) this.lastPlayerTalk = Date.now()
+    this.lastSpontaneous = Math.max(this.lastSpontaneous || 0, Date.now() - 30000)
     // 頼みごとは言葉から確実に読み取る (小さいAIは引き受けると言っても action を書き忘れる)
     if (isHuman) {
       const req = requestFromText(text, { from, hasHome: !!this.home })
@@ -875,6 +984,8 @@ export class Agent {
   async _inVoice (text, messages, priority) {
     let issues = voiceIssues(this.character, text)
     if (!issues.length) return text
+    // プレイヤーへの返事は、AIにもう一度頼むと遅くなるので、プログラムで直すだけにする
+    if (priority === PRIORITY.HUMAN) { log.info(this.name, `🎭 口調を直した: ${text} (${issues.join(' / ')})`); return fixVoice(this.character, text) }
     log.info(this.name, `🎭 口調が違うので言い直し: ${text} (${issues.join(' / ')})`)
     try {
       const r = await this.society.llm.requestJson([...messages,

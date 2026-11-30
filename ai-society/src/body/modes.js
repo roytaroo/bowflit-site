@@ -347,6 +347,11 @@ class ModeController {
         this.map[mode_name].paused = true;
     }
 
+    // しばらくの間だけ止める (行動が終わっても勝手に戻らない)
+    pauseFor(mode_name, ms) {
+        if (this.map[mode_name]) this.map[mode_name].pausedUntil = Date.now() + ms;
+    }
+
     unpause(mode_name) {
         const mode = this.map[mode_name];
         //if  unpause func is defined and mode is currently paused
@@ -387,7 +392,7 @@ class ModeController {
         }
         for (let mode of this.list) {
             let interruptible = mode.interrupts.some(i => i === 'all') || mode.interrupts.some(i => i === this.agent.actions.currentActionLabel);
-            if (mode.on && !mode.paused && !mode.active && (this.agent.isIdle() || interruptible)) {
+            if (mode.on && !mode.paused && !(mode.pausedUntil > Date.now()) && !mode.active && (this.agent.isIdle() || interruptible)) {
                 await mode.update(this.agent);
             }
             if (mode.active) break;

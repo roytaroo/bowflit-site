@@ -115,7 +115,7 @@ class GeminiProvider {
   constructor (cfg) {
     this.cfg = cfg
     this.model = cfg.model
-    this.minGapMs = Math.ceil(60000 / (cfg.rpm ?? 10)) // 無料枠の回数制限 (1分あたり) に合わせて間隔を空ける
+    this.minGapMs = Math.ceil(60000 / (cfg.rpm ?? 15)) // 無料枠の回数制限 (1分あたり) に合わせて間隔を空ける
     this.next = 0
     this.noThinkingConfig = false
     // 混んでいる(503)・使えない(404)ときに順に試す予備のモデル
@@ -177,10 +177,18 @@ class GeminiProvider {
         continue
       }
       if (res.status === 429) {
-        // 回数制限: 少し待ってやり直す
-        const wait = 15000 * (attempt + 1)
-        log.warn('llm', `Geminiの回数制限 (HTTP 429)。${wait / 1000}秒待ってやり直す`)
-        this.next = Math.max(this.next, Date.now() + wait)
+        const body = await res.text().catch(() => '')
+        if (/PerDay|per day|daily/i.test(body)) {
+          // 1日の回数を使い切った: そのモデルは明日まで使わない。予備のモデルがあればそちらで
+          this.busyUntil.set(useModel, Date.now() + 6 * 3600000)
+          log.warn('llm', `Gemini ${useModel} の今日の無料回数を使い切った。別のモデルに切り替える`)
+          if (this.models.every(m => this.busyUntil.get(m) > Date.now())) throw new Error('Geminiの今日の無料回数を全部使い切った (明日には戻る)')
+          continue
+        }
+        // 1分あたりの回数制限: 長く待たずに、しばらく別のモデルを使う
+        this.busyUntil.set(useModel, Date.now() + 60000)
+        log.warn('llm', `Geminiの回数制限 (HTTP 429, ${useModel})。1分間は別のモデルを使う`)
+        if (this.models.every(m => this.busyUntil.get(m) > Date.now())) this.next = Math.max(this.next, Date.now() + 8000)
         continue
       }
       if (!res.ok) {

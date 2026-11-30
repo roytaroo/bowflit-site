@@ -7,12 +7,15 @@ const ITEM_WORDS = [
 
 export function requestFromText (text, { from, hasHome = false } = {}) {
   const t = String(text || '')
+  if (/(あげる|あげます|どうぞ|プレゼント)/.test(t) && !/(ちょうだい|ください|くれ)/.test(t)) return null // こちらが渡す話
   if (/(止まって|待って|ストップ|じっとして)/.test(t)) return { action: { name: 'rest', args: { seconds: 30 } } }
   if (/(ついてきて|ついて来て|付いてきて|ついておいで)/.test(t)) return { action: { name: 'follow', args: { name: from, seconds: 90 } } }
   if (/(寝て|寝よう|ねよう|おやすみ)/.test(t)) return { action: { name: 'sleep', args: {} } }
   if (/(ちょうだい|ください|くれ|渡して|わたして|貸して)/.test(t)) {
     const it = ITEM_WORDS.find(([re]) => re.test(t))
     if (it) return { action: { name: 'give', args: { to: from, item: it[1], count: it[1] === 'bread' ? 4 : 8 } } }
+    // 「何かちょうだい」「ものください」: 何を渡すかは体が選ぶ (食べ物 → 松明 → 素材)
+    return { action: { name: 'give', args: { to: from, item: 'something' } } }
   }
   if (/(家|建築|建て|つくって|作って).*(して|て|よう|ろ|こう)|建築|家建て|家作/.test(t) && !/(作業台|ツルハシ|剣|松明)/.test(t)) {
     return { focus: 'build', action: hasHome ? null : { name: 'set_home', args: {} } }

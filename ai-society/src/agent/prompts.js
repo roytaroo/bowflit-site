@@ -85,7 +85,7 @@ export const DECIDE_ACTIONS = ['collect', 'craft', 'build_house', 'explore', 'go
 export const REQUEST_ACTIONS = ['go_to_player', 'follow', 'give', 'rest', 'collect', 'explore', 'go_home', 'fish', 'plant_and_harvest', 'build_house', 'store_items', 'wander', 'sleep', 'set_home', 'craft', 'eat']
 
 export function buildReplyPrompt (ctx) {
-  const { character, agentRow, speakerDisplay, text, relationText, aboutMemories, recentChat, stateText, isHuman, thread, stance, why, isGroup, others = [], sightings = '', experience = '' } = ctx
+  const { character, agentRow, speakerDisplay, text, relationText, aboutMemories, recentChat, stateText, isHuman, thread, stance, why, isGroup, others = [], sightings = '', experience = '', received = '', earlier = [] } = ctx
   const types = Object.keys(EVENT_EFFECTS).filter(k => k !== 'died').join('|')
   const threadText = thread && thread.length > 1
     ? thread.slice(1).map(l => `- ${l.display}「${l.text}」`).join('\n')
@@ -104,6 +104,8 @@ ${speakerDisplay}が${isGroup ? 'みんなに' : 'あなたに(または近く�
 - 場所は「家から東へ約38ブロック」のように家を基準に言う (【状況】の「いる場所」をそのまま使う)。座標の数字は言わない
 - 誰かの居場所を聞かれたら【見かけた人】を見て「3分前に家から東へ約56ブロックで見た」のように、いつ・どこで見たかを答える。見ていなければ「見てない」と言う。人から聞いた話なら、そう言う
 - 知らないことは知らないと言い、作り話をしない
+- 物をもらった話は【受け取った物】に書いてある物だけを根拠にする。そこに無ければ、まだ何も受け取っていないと正直に言う (物の名前を当てずっぽうで言わない)
+- 物をくださいと頼まれたら、【状況】の持ち物の中から実際に持っている物を選び、"action" に {"name":"give","args":{"to":"相手の名前","item":"アイテムID","count":数}} を入れる。持っていなければ正直にそう言う
 必ず次のJSONだけで答える:
 {"say":"返事","ask":null または "住人の名前","action":null または {"name":"行動名","args":{}},"goal":null または "新しい短期目標","relationship_event":null または {"type":"${types}","note":"相手の発言をどう受け取ったか(20字)"}}
 `
@@ -122,7 +124,7 @@ ${memoryLines(aboutMemories)}
 【最近の会話】
 ${recentChat || '- なし'}
 ${threadText ? `\n【この話題で他の人がすでに言ったこと】\n${threadText}\n` : ''}${others.length ? `\n近くにいる住人: ${others.join(', ')}\n` : ''}${stance ? `\n(あなたの反応の方向性の目安: ${stance}${why ? ` — ${why}` : ''}。ただし性格に合わなければ従わなくてよい)\n` : ''}
-${speakerDisplay}「${text}」
+${received ? `【受け取った物】${received}\n` : ''}${earlier.length ? `(${speakerDisplay}はその前にも「${earlier.join('」「')}」と言っていた。まとめて答えてよい)\n` : ''}${speakerDisplay}「${text}」
 返事をJSONで答えて。`
   return [{ role: 'system', content: system }, { role: 'user', content: user }]
 }
@@ -207,5 +209,30 @@ export function buildRespawnPrompt ({ character, agentRow, cause, count, nearby,
 ${nearby ? `近くに${nearby}がいる。話しかけてもよい。` : '近くに誰もいないなら、ひとりごと。'}
 必ず次のJSONだけで答える: {"say":"一言","lesson":"次から気をつけること(20字以内)"}`
   const user = `【自分の最近の経験】\n${experience || '- 特になし'}\nJSONで答えて。`
+  return [{ role: 'system', content: system }, { role: 'user', content: user }]
+}
+
+// 自分から話しかける (だいきや近くの仲間に)。挨拶だけでなく、具体的な話題を
+export function buildInitiatePrompt ({ character, agentRow, targetDisplay, isHuman, stateText, experience, aboutMemories, relationText, recentChat, heldItem }) {
+  const system = personaBlock(character, agentRow, { compact: true }) + `
+
+今、近くに${targetDisplay}${isHuman ? '(人間のプレイヤー)' : ''}がいる。自分から話しかける。
+話題は、今やっていること・さっきの出来事・自分の経験・見つけた物・相手の様子 (手に持っている物など)・相手との思い出・時間 (もうすぐ夜など)・頼みごと・相手への質問 などから、今の状況で自然なものを1つ選ぶ。
+あいさつだけで終わらせず、具体的なことを話す。1〜2文、50字以内。最近の会話と同じ話題は避ける。
+話す気分でなければ say を空にしてよい。
+必ず次のJSONだけで答える: {"say":"話しかける言葉"}`
+  const user = `【今の状況】
+${stateText}
+${heldItem ? `${targetDisplay}が手に持っている物: ${heldItem}\n` : ''}
+【自分の最近の経験】
+${experience || '- 特になし'}
+
+【${targetDisplay}との関係】${relationText || '特になし'}
+【${targetDisplay}についての記憶】
+${memoryLines(aboutMemories)}
+
+【最近の会話】
+${recentChat || '- なし'}
+JSONで答えて。`
   return [{ role: 'system', content: system }, { role: 'user', content: user }]
 }

@@ -41,6 +41,8 @@ export class Floor {
     this.rng = Math.random
     this.chain = Promise.resolve() // 発言は1つずつ順番に処理 (2つの会話が混ざらないように)
     this.active = 0 // 処理中のプレイヤー発言の数 (この間は住人の「次に何するか」の思考を止めて返事を先に)
+    this.latest = new Map() // 人ごとの最新の発言番号 (古い発言にまとめて返事しないように)
+    this.unanswered = new Map() // 人ごとの、まだ返事していない発言
   }
 
   busy () { return this.active > 0 }
@@ -82,15 +84,27 @@ export class Floor {
     if (!text || this.isDuplicate(from, text)) return Promise.resolve(null)
     this.society.conversation.holdForHuman((this.cfg.thread_hold_sec) * 1000)
     this.active++
-    const run = this.chain.then(() => this._handle(from, text, opts)).finally(() => { this.active-- })
+    const seq = (this.latest.get(from) || 0) + 1
+    this.latest.set(from, seq)
+    // 待っている間に次の発言が来たら、古い発言には個別に返事せず、最新の発言にまとめて返事する
+    const run = this.chain.then(() => this._handle(from, text, { ...opts, seq })).finally(() => { this.active-- })
     this.chain = run.catch(() => {})
     return run
   }
 
-  async _handle (from, text, { source = 'chat' } = {}) {
+  async _handle (from, text, { source = 'chat', seq = null } = {}) {
     const soc = this.society
     const agents = soc.aliveAgents().filter(a => a.ready())
     if (!agents.length) return null
+    const waiting = this.unanswered.get(from) || []
+    if (seq != null && this.latest.get(from) !== seq) {
+      // もっと新しい発言が来ている: これは聞いたことだけ覚えて、返事は最新の発言のときにまとめて
+      waiting.push(text); this.unanswered.set(from, waiting.slice(-3))
+      for (const a of agents) a.hearHuman(from, text, { source })
+      return null
+    }
+    this.unanswered.set(from, [])
+    const earlier = waiting.length ? waiting : []
     const isGroup = GROUP_WORDS.test(text)
     const addressed = this.resolve(findAddressed(text, this.aliases())).filter(n => agents.some(a => a.name === n))
     const range = soc.config.conversation?.hearing_range ?? 32
@@ -98,7 +112,7 @@ export class Floor {
     // 誰に聞こえたか: 「みんな」なら全員、名指しされた人は遠くても、それ以外は近くの人だけ。
     // プレイヤーがワールドにいない(位置不明)なら全員に聞こえる扱い
     const listeners = agents.filter(a => isGroup || addressed.includes(a.name) || !ppos || !a.bot?.entity || a.bot.entity.position.distanceTo(ppos) <= range)
-    const thread = { id: ++this.threadSeq, from, fromDisplay: soc.displayName(from), text, source, isGroup, lines: [{ who: from, display: soc.displayName(from), text }] }
+    const thread = { id: ++this.threadSeq, seq, from, fromDisplay: soc.displayName(from), text, earlier, source, isGroup, startedAt: Date.now(), lines: [{ who: from, display: soc.displayName(from), text }] }
     log.info('floor', `${source === 'voice' ? '🎤' : '⌨'} ${thread.fromDisplay}「${text}」 名指し:[${addressed.join(',')}]${isGroup ? ' 全員へ' : ''} 聞こえた:${listeners.length}人`)
     soc.conversation.holdForHuman((this.cfg.thread_hold_sec) * 1000)
     for (const a of listeners) a.hearHuman(from, text, { toMe: addressed.includes(a.name), isGroup, source })
@@ -106,6 +120,8 @@ export class Floor {
 
     const plan = await this.choose({ from, text, listeners, addressed, isGroup })
     log.info('floor', `返事する人: ${plan.map(p => `${soc.displayName(p.name)}(${p.stance || '-'})`).join(' → ') || 'なし'}`)
+    // 返事を考える前に、まずその人の方を向く (聞いていることが分かるように)
+    for (const p of plan) soc.agents.get(p.name)?.faceHuman?.(from)
     const done = new Set()
     let asks = 0
     for (let i = 0; i < plan.length; i++) {
@@ -114,9 +130,14 @@ export class Floor {
       if (!agent || done.has(p.name) || !agent.alive) continue
       done.add(p.name)
       let res = null
+      const isAddressed = addressed.includes(agent.name) || p.asked || listeners.length === 1
       try {
-        res = await agent.respondInThread(thread, { stance: p.stance, why: p.why, addressed: addressed.includes(agent.name) || p.asked, isGroup })
+        res = await agent.respondInThread(thread, { stance: p.stance, why: p.why, addressed: isAddressed, isGroup })
       } catch (e) { log.warn(agent.name, '返事に失敗: ' + e.message) }
+      // AIが答えられなかった (混雑・回数制限・遅すぎ) とき、話しかけられた本人は短く返して、頼みごとはやる
+      if (!res && isAddressed && i === 0) {
+        try { res = await agent.quickReply(from, text) } catch (e) { log.warn(agent.name, e.message) }
+      }
       if (res?.say) thread.lines.push({ who: agent.name, display: agent.display, text: res.say })
       // 他の住人に話を振ったら、その人も答える (連鎖は最大 max_ask_chain 回)
       const asked = res?.ask ? this.resolve([res.ask])[0] || (soc.agents.has(res.ask) ? res.ask : null) : null
@@ -163,7 +184,7 @@ export class Floor {
     }
     // 簡易ルール (LLMなし・即決): 社交性で重み付けした抽選。態度もばらけさせる
     const pool = others.map(a => ({ a, w: (a.character.sociability ?? 0.5) * (0.5 + this.rng()) })).sort((x, y) => y.w - x.w)
-    const n = isGroup ? Math.min(max, Math.max(1, Math.ceil(pool.length * 0.6))) : (pool.length && pool[0].w > 0.3 ? 1 : 0)
+    const n = isGroup ? Math.min(max, Math.max(1, Math.ceil(pool.length * 0.6))) : (pool.length ? 1 : 0) // 誰かは必ず答える (無視されたように感じないように)
     const stances = isGroup ? ['賛成', '便乗', '質問', '冗談', '面倒', '心配'] : ['質問', '便乗', '冗談']
     const used = new Set()
     for (const { a } of pool.slice(0, n)) {

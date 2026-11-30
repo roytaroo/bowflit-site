@@ -62,6 +62,46 @@ function noteOres (ctx) {
   }
 }
 
+
+const JA_ITEMS = [
+  [/パン/, 'bread'], [/原木|木材|丸太|^木$/, 'oak_log'], [/板/, 'oak_planks'], [/丸石|^石$/, 'cobblestone'], [/松明|たいまつ/, 'torch'],
+  [/石炭/, 'coal'], [/鉄/, 'iron_ingot'], [/ツルハシ|つるはし/, 'stone_pickaxe'], [/剣/, 'stone_sword'], [/ベッド/, 'white_bed'], [/作業台/, 'crafting_table'], [/肉|ステーキ/, 'cooked_beef']
+]
+
+// 分けてあげやすい物: 食べ物 → 松明 → 素材 (多いもの)。自分の道具やベッドは渡さない
+function pickShareable (items) {
+  const keep = /(_pickaxe|_axe|_sword|_shovel|_hoe|_bed|_helmet|_chestplate|_leggings|_boots|shield)$/
+  const food = items.find(i => /^(bread|cooked_|baked_potato|apple|carrot|golden_carrot)/.test(i.name))
+  if (food) return food
+  const torch = items.find(i => i.name === 'torch' && i.count >= 4)
+  if (torch) return torch
+  return items.filter(i => !keep.test(i.name)).sort((x, y) => y.count - x.count)[0] || null
+}
+
+// 相手の目の前まで行って、相手の方へ投げて渡す。相手が拾うまで少し待つ (自分で拾い直さないように)
+async function handTo (bot, to, item, n) {
+  const target = () => bot.players[to]?.entity
+  if (!target()) return false
+  await limitedGo(bot, target().position, 2, 30000)
+  const e = target()
+  if (!e) return false
+  bot.modes?.pauseFor?.('item_collecting', 20000) // 投げた物を自分で拾い直さないように
+  let received = false
+  const onCollect = (collector) => { if (collector?.username === to) received = true }
+  bot.on('playerCollect', onCollect)
+  try {
+    await bot.lookAt(e.position.offset(0, 1.2, 0), true)
+    const it = bot.inventory.items().find(i => i.name === item)
+    if (!it) return false
+    await bot.toss(it.type, null, Math.min(n, bot.inventory.items().filter(i => i.name === item).reduce((s, i) => s + i.count, 0)))
+    const until = Date.now() + 8000
+    while (!received && Date.now() < until && !bot.interrupt_code) await new Promise(resolve => setTimeout(resolve, 250))
+    return received
+  } catch { return false } finally {
+    bot.removeListener('playerCollect', onCollect)
+  }
+}
+
 async function walkHome (ctx, p, range) {
   const { bot, agent } = ctx
   const dist = () => bot.entity.position.distanceTo(new Vec3(p.x, p.y, p.z))
@@ -287,18 +327,28 @@ export const BODY_ACTIONS = {
     async run (ctx, a) {
       const { bot } = ctx
       const to = nameOf(ctx, { name: a.to ?? a.name ?? a.player })
+      if (!to || !bot.players[to]?.entity) return `${to || '相手'}が近くにいないので渡せない`
+      const items = bot.inventory.items()
       let item = String(a.item || '')
+      const ja = JA_ITEMS.find(([re]) => re.test(item))
+      if (ja) item = ja[1]
       // 「oak_log」と言われて spruce_log しか無ければ、ある原木を渡す
-      if (!bot.inventory.items().some(i => i.name === item)) {
-        const alt = bot.inventory.items().find(i => (item.endsWith('_log') && i.name.endsWith('_log')) || (item.endsWith('_planks') && i.name.endsWith('_planks')))
+      if (!items.some(i => i.name === item)) {
+        const alt = items.find(i => (/_log$|^log$/.test(item) && i.name.endsWith('_log')) || (/planks/.test(item) && i.name.endsWith('_planks')) || (item && i.name.includes(item)))
         if (alt) item = alt.name
       }
-      const have = bot.inventory.items().filter(i => i.name === item).reduce((n, i) => n + i.count, 0)
-      if (!have) return `${a.item}を持っていない`
-      const n = Math.min(have, Number(a.count) || 1)
-      const ok = await skills.giveToPlayer(bot, item, to, n)
+      // 「何かちょうだい」: 何を渡すか決まっていなければ、分けてあげやすい物を選ぶ
+      if (!items.some(i => i.name === item)) {
+        if (a.item && !/^(something|any|item|もの|物|何か|なにか)?$/i.test(String(a.item))) return `${a.item}を持っていない`
+        const pick = pickShareable(items)
+        if (!pick) return '渡せる物を何も持っていない'
+        item = pick.name
+      }
+      const have = items.filter(i => i.name === item).reduce((n, i) => n + i.count, 0)
+      const n = Math.max(1, Math.min(have, Number(a.count) || (have >= 8 ? 4 : 1)))
+      const ok = await handTo(bot, to, item, n)
       if (ok) ctx.agent.onGave?.(to, item, n)
-      return ok ? `${to}に${item}を${n}個渡した` : `${to}に渡せなかった (${why(bot)})`
+      return ok ? `${to}に${item}を${n}個渡した` : `${to}に${item}を投げたが、受け取ってもらえなかった (足元に落ちている)`
     }
   },
   store_items: {

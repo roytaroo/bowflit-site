@@ -147,16 +147,14 @@ test('マイク入力サーバー: 発言を受け取って進行役へ渡す', 
   assert.deepEqual(got, [['Daiki', 'めたん、こんにちは', 'voice']])
 })
 
-test('続けて話しかけても、会話は1つずつ順番に処理される', async () => {
+test('返事を待っている間に続けて話しかけたら、古い発言には個別に返さず最新の発言にまとめて答える', async () => {
   const { soc, said } = world({ floor: { interject_chance: 0 } })
   const [a, b] = await Promise.all([soc.floor.handleHuman('Daiki', 'みんな、釣りしない?'), soc.floor.handleHuman('Daiki', 'めたん、どう?')])
-  const nA = a.thread.lines.length - 1
-  assert.ok(nA >= 1)
+  assert.equal(a, null) // 古い発言には個別に返事しない
   assert.equal(b.plan[0].name, 'Metan')
-  // 最初の会話の返事が全部終わってから、次の会話の返事が出る
-  assert.equal(said.length, nA + b.thread.lines.length - 1)
-  assert.equal(said[nA][0], 'Metan')
-  assert.deepEqual(said.slice(0, nA).map(x => x[1]), a.thread.lines.slice(1).map(l => l.text))
+  assert.deepEqual(b.thread.earlier, ['みんな、釣りしない?']) // 前の発言もまとめて伝わる
+  assert.equal(said.length, b.thread.lines.length - 1)
+  assert.equal(said[0][0], 'Metan')
 })
 
 test('カタカナ・ひらがなの違いがあっても名指しになる', async () => {
