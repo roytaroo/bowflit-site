@@ -2,7 +2,7 @@
   "username": "NurseT",
   "display_name": "ナースロボ_タイプT",
   "color": "#F08BB0",
-  "enabled": false,
+  "enabled": true,
   "voice": {
     "engine": "voicevox",
     "speaker_name": "ナースロボ＿タイプＴ",

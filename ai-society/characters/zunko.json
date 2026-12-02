@@ -2,7 +2,7 @@
   "username": "Zunko",
   "display_name": "東北ずん子",
   "color": "#5DAF4E",
-  "enabled": false,
+  "enabled": true,
   "voice": {
     "engine": "voicevox",
     "speaker_name": "東北ずん子",
